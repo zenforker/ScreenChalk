@@ -12,6 +12,7 @@ Permissions: System Settings -> Privacy & Security -> Screen Recording & Accessi
 
 import math
 import sys
+import time
 from enum import Enum, auto
 
 from PyQt6.QtCore import (QObject, QPoint, QPointF, QRect, QRectF,
@@ -19,9 +20,11 @@ from PyQt6.QtCore import (QObject, QPoint, QPointF, QRect, QRectF,
 from PyQt6.QtGui import (QAction, QBrush, QColor, QCursor, QFont, QFontMetrics,
                          QGuiApplication,
                          QImage, QKeySequence, QPainter, QPainterPath, QPen,
-                         QPixmap, QPolygonF, QShortcut, QRadialGradient)
+                         QPicture, QPixmap, QPolygonF, QShortcut, QRadialGradient,
+                         QLinearGradient, QConicalGradient)
 from PyQt6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QGridLayout,
-                             QLabel, QLineEdit, QToolButton, QVBoxLayout, QWidget)
+                             QHBoxLayout, QLabel, QLineEdit, QToolButton,
+                             QVBoxLayout, QWidget)
 
 # Try pynput for the global hotkey; degrade gracefully if missing
 try:
@@ -103,20 +106,67 @@ class Tool(Enum):
     SPOTLIGHT = auto()  # spotlight
     LASER = auto()      # laser pointer
     NUMBER = auto()     # step number stamp
+    MOSAIC = auto()     # pixelate a region (hide private info)
+
+
+def _late_constants():
+    global LIVE_DISABLED_TOOLS, FADE_TOOLS
+    LIVE_DISABLED_TOOLS = (Tool.ZOOM, Tool.SPOTLIGHT, Tool.MOSAIC)
+    FADE_TOOLS = (Tool.PEN, Tool.LINE, Tool.ARROW, Tool.DARROW, Tool.RECT,
+                  Tool.RECT_F, Tool.ELLIPSE, Tool.ELLIPSE_F)
 
 
 PEN_SIZES = [2, 4, 8, 14, 22]
 
-TRANSPARENT_COLORS = [
-    QColor(255, 235, 0, 110), QColor(0, 200, 80, 110), QColor(255, 80, 180, 110),
-    QColor(0, 160, 255, 110), QColor(255, 140, 0, 110), QColor(186, 0, 255, 180),
-]
+# Vivid, saturated pen colors (shown as round swatches)
 OPAQUE_COLORS = [
-    QColor(220, 0, 0), QColor(0, 90, 220), QColor(0, 150, 0),
-    QColor(255, 200, 0), QColor(0, 0, 0), QColor(255, 255, 255),
+    QColor("#FF1744"),  # red
+    QColor("#FF6D00"),  # orange
+    QColor("#FFD600"),  # yellow
+    QColor("#00E676"),  # green
+    QColor("#1DE9B6"),  # teal
+    QColor("#00B0FF"),  # sky
+    QColor("#2962FF"),  # blue
+    QColor("#D500F9"),  # purple
+    QColor("#FF4081"),  # pink
+    QColor("#000000"),  # black
+    QColor("#FFFFFF"),  # white
+]
+# Neon highlighter colors (translucent, shown as rounded-square swatches)
+HL_ALPHA = 120
+TRANSPARENT_COLORS = [
+    QColor(255, 255, 0, HL_ALPHA),    # neon yellow
+    QColor(57, 255, 20, HL_ALPHA),    # neon green
+    QColor(0, 229, 255, HL_ALPHA),    # neon cyan
+    QColor(41, 121, 255, HL_ALPHA),   # neon blue
+    QColor(255, 63, 212, HL_ALPHA),   # neon pink
+    QColor(255, 145, 0, HL_ALPHA),    # neon orange
+    QColor(255, 82, 82, HL_ALPHA),    # neon red
+    QColor(179, 136, 255, HL_ALPHA),  # neon violet
 ]
 
+# Toolbar theme
+UI_BG = QColor(255, 255, 255, 246)
+UI_FG = QColor("#2B2F3A")
+UI_LINE = QColor(20, 24, 40, 30)
+UI_ACCENT_A = QColor("#7C4DFF")
+UI_ACCENT_B = QColor("#00B0FF")
+
 UNDO_LIMIT = 40
+
+# Tools that need the frozen screenshot
+LIVE_DISABLED_TOOLS = None   # filled after Tool is defined (see below)
+
+FADE_HOLD = 2.5    # fading ink: seconds fully visible
+FADE_OUT = 1.0     # then seconds to fade away
+FADE_TOOLS = None  # filled below
+
+BOARDS = [None, "white", "black", "grid"]
+BOARD_NAMES = {None: "Board off", "white": "Whiteboard", "black": "Blackboard",
+               "grid": "Grid paper"}
+
+
+_late_constants()
 
 
 def shift_down() -> bool:
@@ -174,241 +224,745 @@ class InlineText(QLineEdit):
         self.deleteLater()
 
 
+# ---------------------------------------------------------------- icons
+
+def _poly(*pts):
+    return QPolygonF([QPointF(x, y) for x, y in pts])
+
+
+def _stroke(p, color, w=2.0):
+    p.setPen(QPen(QColor(color), w, Qt.PenStyle.SolidLine,
+                  Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+
+def _fill(p, color):
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(QColor(color)))
+
+
+def _arrow_head(p, tip, frm, color, size=7.5):
+    ang = math.atan2(tip[1] - frm[1], tip[0] - frm[0])
+    a1, a2 = ang + math.radians(152), ang - math.radians(152)
+    _fill(p, color)
+    p.drawPolygon(_poly(tip,
+                        (tip[0] + size * math.cos(a1), tip[1] + size * math.sin(a1)),
+                        (tip[0] + size * math.cos(a2), tip[1] + size * math.sin(a2))))
+
+
+def _with_alpha(c, a):
+    c = QColor(c)
+    c.setAlpha(a)
+    return c
+
+
+# Default accent color per icon (drawn in addition to the base fg color)
+ICON_TINT = {
+    "pen": "#FF1744", "line": "#00B0FF", "path": "#FF9100", "hline": "#00BFA5",
+    "rect_f": "#FF1744", "ellipse_f": "#FF1744", "number": "#FF1744",
+    "check": "#00E676", "cross": "#FF1744", "eraser": "#FF80AB",
+    "clear": "#FF5252", "spotlight": "#FFD740", "laser": "#FF1744",
+    "zoom": "#00B8D4", "save": "#00B0FF", "quicksave": "#FFAB00",
+    "frozen": "#40C4FF", "live": "#00E676", "resume": "#00E676",
+    "copy": "#B388FF", "area": "#FFAB00",
+    "mosaic": "#00B8D4", "fade": "#E040FB", "board": "#00C853",
+    "timer": "#FF6D00", "help": "#7C4DFF",
+}
+
+
+def paint_icon(p: QPainter, name: str, fg: QColor, tint: QColor):
+    """Draw a vector icon into a 24x24 logical box."""
+    if name == "pen":
+        _fill(p, tint)
+        p.drawPolygon(_poly((7, 15), (16, 6), (19, 9), (10, 18)))
+        _stroke(p, fg, 1.6)
+        p.drawPolygon(_poly((4.5, 20.5), (6, 15), (16, 5), (20, 9), (10, 19)))
+        p.drawLine(QPointF(14, 7), QPointF(18, 11))
+        _fill(p, fg)
+        p.drawPolygon(_poly((4.5, 20.5), (5.4, 17.3), (7.7, 19.6)))
+    elif name == "line":
+        _stroke(p, fg, 2.2)
+        p.drawLine(QPointF(5, 19), QPointF(19, 5))
+        p.setPen(QPen(fg, 1.4))
+        p.setBrush(QBrush(tint))
+        p.drawEllipse(QPointF(5, 19), 2.6, 2.6)
+        p.drawEllipse(QPointF(19, 5), 2.6, 2.6)
+    elif name == "path":
+        _stroke(p, fg, 2.0)
+        pts = [(3, 18), (9, 8), (14, 15), (21, 5)]
+        p.drawPolyline(_poly(*pts))
+        p.setPen(QPen(fg, 1.3))
+        p.setBrush(QBrush(tint))
+        for x, y in pts:
+            p.drawEllipse(QPointF(x, y), 2.1, 2.1)
+    elif name == "hline":
+        _stroke(p, fg, 2.2)
+        p.drawLine(QPointF(2, 12), QPointF(22, 12))
+        p.setPen(QPen(fg, 1.5))
+        p.setBrush(QBrush(tint))
+        p.drawEllipse(QPointF(12, 12), 3.2, 3.2)
+    elif name == "arrow":
+        _stroke(p, fg, 2.2)
+        p.drawLine(QPointF(5, 19), QPointF(16, 8))
+        _arrow_head(p, (20, 4), (5, 19), fg, 9)
+    elif name == "darrow":
+        _stroke(p, fg, 2.2)
+        p.drawLine(QPointF(8, 16), QPointF(16, 8))
+        _arrow_head(p, (20, 4), (4, 20), fg, 8.5)
+        _arrow_head(p, (4, 20), (20, 4), fg, 8.5)
+    elif name in ("rect", "rect_f"):
+        p.setPen(QPen(fg, 2.0))
+        p.setBrush(QBrush(tint) if name == "rect_f" else Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(3.5, 6, 17, 12), 2.5, 2.5)
+    elif name in ("ellipse", "ellipse_f"):
+        p.setPen(QPen(fg, 2.0))
+        p.setBrush(QBrush(tint) if name == "ellipse_f" else Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QRectF(3, 5.5, 18, 13))
+    elif name == "text":
+        _stroke(p, fg, 2.6)
+        p.drawLine(QPointF(5.5, 5.5), QPointF(18.5, 5.5))
+        p.drawLine(QPointF(12, 5.5), QPointF(12, 19))
+        _stroke(p, fg, 1.8)
+        p.drawLine(QPointF(9, 19.5), QPointF(15, 19.5))
+    elif name == "number":
+        _fill(p, tint)
+        p.drawEllipse(QPointF(12, 12), 9.5, 9.5)
+        f = QFont()
+        f.setPixelSize(13)
+        f.setBold(True)
+        p.setFont(f)
+        lum = 0.3 * tint.red() + 0.59 * tint.green() + 0.11 * tint.blue()
+        p.setPen(QColor("#111") if lum > 170 else QColor("white"))
+        p.drawText(QRectF(0, 0, 24, 24.5), Qt.AlignmentFlag.AlignCenter, "1")
+    elif name == "check":
+        _stroke(p, tint, 3.2)
+        p.drawPolyline(_poly((4.5, 12.5), (9.5, 17.5), (19.5, 6.5)))
+    elif name == "cross":
+        _stroke(p, tint, 3.2)
+        p.drawLine(QPointF(6, 6), QPointF(18, 18))
+        p.drawLine(QPointF(18, 6), QPointF(6, 18))
+    elif name == "eraser":
+        p.save()
+        p.translate(12.5, 11)
+        p.rotate(-45)
+        _fill(p, tint)
+        p.drawRoundedRect(QRectF(-9, -4.5, 8, 9), 2, 2)
+        p.drawRect(QRectF(-5, -4.5, 4, 9))
+        p.setPen(QPen(fg, 1.7))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(-9, -4.5, 18, 9), 2.2, 2.2)
+        p.restore()
+        _stroke(p, fg, 1.6)
+        p.drawLine(QPointF(11, 21), QPointF(20, 21))
+    elif name == "clear":
+        _stroke(p, fg, 1.8)
+        p.drawLine(QPointF(4, 7), QPointF(20, 7))
+        p.drawPolyline(_poly((9, 7), (9.5, 4), (14.5, 4), (15, 7)))
+        p.drawPolyline(_poly((6, 7), (7, 20.5), (17, 20.5), (18, 7)))
+        _stroke(p, tint, 1.8)
+        p.drawLine(QPointF(10, 10.5), QPointF(10.3, 17))
+        p.drawLine(QPointF(14, 10.5), QPointF(13.7, 17))
+    elif name in ("undo", "redo"):
+        p.save()
+        if name == "redo":
+            p.translate(24, 0)
+            p.scale(-1, 1)
+        _stroke(p, fg, 2.1)
+        path = QPainterPath(QPointF(4.5, 10))
+        path.lineTo(14.5, 10)
+        path.cubicTo(18, 10, 20, 12.5, 20, 15)
+        path.cubicTo(20, 17.5, 18, 20, 14.5, 20)
+        path.lineTo(9, 20)
+        p.drawPath(path)
+        p.drawPolyline(_poly((9, 5.5), (4.5, 10), (9, 14.5)))
+        p.restore()
+    elif name == "spotlight":
+        _fill(p, QColor(43, 47, 58, 200))
+        p.drawRoundedRect(QRectF(2.5, 2.5, 19, 19), 4.5, 4.5)
+        g = QRadialGradient(QPointF(12, 12), 7)
+        g.setColorAt(0.0, QColor("white"))
+        g.setColorAt(0.55, tint)
+        g.setColorAt(1.0, _with_alpha(tint, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(g))
+        p.drawEllipse(QPointF(12, 12), 7, 7)
+    elif name == "laser":
+        for (x, y, r, a) in [(4.5, 19.5, 1.1, 70), (7.5, 16.5, 1.5, 120), (10.5, 13.5, 1.9, 180)]:
+            _fill(p, _with_alpha(tint, a))
+            p.drawEllipse(QPointF(x, y), r, r)
+        g = QRadialGradient(QPointF(16, 8), 7.5)
+        g.setColorAt(0.0, _with_alpha(tint, 170))
+        g.setColorAt(1.0, _with_alpha(tint, 0))
+        p.setBrush(QBrush(g))
+        p.drawEllipse(QPointF(16, 8), 7.5, 7.5)
+        p.setPen(QPen(QColor("white"), 1.2))
+        p.setBrush(QBrush(tint))
+        p.drawEllipse(QPointF(16, 8), 3.6, 3.6)
+    elif name == "area":
+        _stroke(p, fg, 2.1)
+        p.drawPolyline(_poly((7, 2.5), (7, 17), (21.5, 17)))
+        p.drawPolyline(_poly((2.5, 7), (17, 7), (17, 21.5)))
+        _fill(p, _with_alpha(tint, 220))
+        p.drawRect(QRectF(8, 8, 8, 8))
+    elif name == "zoom":
+        _stroke(p, fg, 2.1)
+        p.drawEllipse(QPointF(10.5, 10.5), 6.8, 6.8)
+        _stroke(p, fg, 3.2)
+        p.drawLine(QPointF(15.8, 15.8), QPointF(20.5, 20.5))
+        _stroke(p, tint, 1.9)
+        p.drawLine(QPointF(10.5, 7.5), QPointF(10.5, 13.5))
+        p.drawLine(QPointF(7.5, 10.5), QPointF(13.5, 10.5))
+    elif name == "pause":
+        _stroke(p, fg, 1.7)
+        p.drawRoundedRect(QRectF(3, 4.5, 18, 13), 2.2, 2.2)
+        p.drawLine(QPointF(8, 20.5), QPointF(16, 20.5))
+        _fill(p, fg)
+        p.drawRoundedRect(QRectF(9, 8, 2.2, 6), 1, 1)
+        p.drawRoundedRect(QRectF(12.8, 8, 2.2, 6), 1, 1)
+    elif name == "copy":
+        _stroke(p, fg, 1.8)
+        p.drawRoundedRect(QRectF(4, 3.5, 11, 13), 2, 2)
+        p.setPen(QPen(fg, 1.8))
+        p.setBrush(QBrush(tint))
+        p.drawRoundedRect(QRectF(9, 8, 11, 13), 2, 2)
+    elif name == "save":
+        _stroke(p, fg, 1.9)
+        p.drawPolyline(_poly((4, 14.5), (4, 20), (20, 20), (20, 14.5)))
+        _stroke(p, tint, 2.2)
+        p.drawLine(QPointF(12, 3.5), QPointF(12, 15))
+        p.drawPolyline(_poly((7.5, 10.5), (12, 15), (16.5, 10.5)))
+    elif name == "quicksave":
+        p.setPen(QPen(tint, 1.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                      Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(QBrush(tint))
+        p.drawPolygon(_poly((13.5, 2), (5, 13.5), (11, 13.5), (9.5, 22),
+                            (19, 9.5), (13, 9.5), (15, 2)))
+    elif name == "frozen":
+        _stroke(p, tint, 1.9)
+        for k in range(6):
+            a = math.radians(90 + 60 * k)
+            ex, ey = 12 + 9.5 * math.cos(a), 12 - 9.5 * math.sin(a)
+            p.drawLine(QPointF(12, 12), QPointF(ex, ey))
+            bx, by = 12 + 6 * math.cos(a), 12 - 6 * math.sin(a)
+            for s in (-1, 1):
+                b = a + s * math.radians(42)
+                p.drawLine(QPointF(bx, by),
+                           QPointF(bx + 3.4 * math.cos(b), by - 3.4 * math.sin(b)))
+    elif name == "mosaic":
+        cell = 16 / 3
+        shades = [235, 120, 200, 90, None, 150, 180, 60, 230]
+        p.setPen(Qt.PenStyle.NoPen)
+        for i, a in enumerate(shades):
+            x, y = 4 + (i % 3) * cell, 4 + (i // 3) * cell
+            p.setBrush(QBrush(tint if a is None else _with_alpha(fg, a)))
+            p.drawRect(QRectF(x + 0.4, y + 0.4, cell - 0.8, cell - 0.8))
+    elif name == "fade":
+        path = QPainterPath(QPointF(3, 19))
+        path.cubicTo(7, 9, 11, 21, 14, 13)
+        path.cubicTo(15.5, 9, 17, 8, 18, 8)
+        g = QLinearGradient(QPointF(3, 19), QPointF(18, 8))
+        g.setColorAt(0, _with_alpha(fg, 0))
+        g.setColorAt(1, fg)
+        p.setPen(QPen(QBrush(g), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                      Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+        _fill(p, tint)
+        star = QPainterPath(QPointF(19.5, 1.5))
+        for (x, y) in [(20.6, 4.4), (23.5, 5.5), (20.6, 6.6), (19.5, 9.5),
+                       (18.4, 6.6), (15.5, 5.5), (18.4, 4.4)]:
+            star.lineTo(x, y)
+        star.closeSubpath()
+        p.drawPath(star)
+    elif name == "board":
+        _stroke(p, fg, 1.8)
+        p.drawRoundedRect(QRectF(2.5, 3.5, 19, 13), 1.8, 1.8)
+        p.drawLine(QPointF(8, 16.5), QPointF(6, 21.5))
+        p.drawLine(QPointF(16, 16.5), QPointF(18, 21.5))
+        _stroke(p, tint, 1.8)
+        chalk = QPainterPath(QPointF(6, 12.5))
+        chalk.cubicTo(8, 7, 10, 7, 11.5, 11)
+        chalk.cubicTo(13, 14.5, 15, 13, 18, 7.5)
+        p.drawPath(chalk)
+    elif name == "timer":
+        _stroke(p, fg, 1.9)
+        p.drawEllipse(QPointF(12, 13.5), 8, 8)
+        p.drawLine(QPointF(9.5, 2.8), QPointF(14.5, 2.8))
+        p.drawLine(QPointF(12, 2.8), QPointF(12, 5.5))
+        p.drawLine(QPointF(18.6, 6.4), QPointF(20, 5))
+        _stroke(p, tint, 2.2)
+        p.drawLine(QPointF(12, 13.5), QPointF(12, 8.5))
+        p.drawLine(QPointF(12, 13.5), QPointF(15.2, 15.5))
+    elif name == "help":
+        _stroke(p, fg, 1.8)
+        p.drawEllipse(QPointF(12, 12), 9.5, 9.5)
+        f = QFont()
+        f.setPixelSize(14)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(tint)
+        p.drawText(QRectF(0, 0, 24, 24.5), Qt.AlignmentFlag.AlignCenter, "?")
+    elif name in ("live", "resume"):
+        p.setPen(QPen(tint, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                      Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(QBrush(tint))
+        if name == "live":
+            p.drawPolygon(_poly((7.5, 5), (19, 12), (7.5, 19)))
+        else:
+            p.drawPolygon(_poly((10, 7), (19, 12), (10, 17)))
+            p.drawRoundedRect(QRectF(5, 7, 2.2, 10), 1, 1)
+
+
 # ---------------------------------------------------------------- toolbar
 
 class FlatBtn(QToolButton):
-    def __init__(self, glyph, tip, checkable=False, fixed=25):
+    """Toolbar button that paints its own vector icon."""
+    SIZE = 30
+
+    def __init__(self, icon, tip, checkable=False, fixed=None, tint=None):
         super().__init__()
-        self.setText(glyph)
+        self.icon_name = icon
+        self.tint = QColor(tint or ICON_TINT.get(icon, UI_FG.name()))
+        self.highlight = False          # "active" look without being checked
+        self.on_wheel = None            # optional callback(steps: int)
         self.setToolTip(tip)
         self.setCheckable(checkable)
-        self.setFixedSize(fixed, fixed)
-        self.setStyleSheet("""
-            QToolButton { border: 1px solid transparent; border-radius: 4px;
-                          background: transparent; font-size: 16px; }
-            QToolButton:hover { background: #e4e4e4; border-color: #c8c8c8; }
-            QToolButton:checked { background: #cfe3ff; border-color: #4a90e2; }
-            QToolButton:disabled { color: #bbb; }
-        """)
+        s = fixed or self.SIZE
+        self.setFixedSize(s, s)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("QToolButton { border: none; background: transparent; }")
+
+    def enterEvent(self, e):
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self.update()
+        super().leaveEvent(e)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+        on = self.isChecked() or self.highlight
+        if on:
+            g = QLinearGradient(r.topLeft(), r.bottomRight())
+            g.setColorAt(0, UI_ACCENT_A)
+            g.setColorAt(1, UI_ACCENT_B)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(g))
+            p.drawRoundedRect(r, 8, 8)
+        elif self.isEnabled() and self.underMouse():
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(20, 24, 40, 18))
+            p.drawRoundedRect(r, 8, 8)
+        if not self.isEnabled():
+            p.setOpacity(0.28)
+        box = min(self.width(), self.height()) - 10
+        p.translate((self.width() - box) / 2, (self.height() - box) / 2)
+        p.scale(box / 24, box / 24)
+        paint_icon(p, self.icon_name, QColor("white") if on else UI_FG, self.tint)
+        p.end()
+
+
+    def wheelEvent(self, e):
+        if self.on_wheel is not None:
+            dy = e.angleDelta().y()
+            if dy:
+                self.on_wheel(1 if dy > 0 else -1)
+            e.accept()
+        else:
+            super().wheelEvent(e)
 
 
 class ColorBtn(QToolButton):
-    def __init__(self, color: QColor, tip):
+    """Round swatch (pen color) or rounded-square swatch (highlighter)."""
+
+    def __init__(self, color: QColor, tip, custom=False):
         super().__init__()
-        self.color = color
+        self.color = QColor(color) if color is not None else None
+        self.custom = custom
         self.setCheckable(True)
-        self.setFixedSize(15, 15)
+        self.setFixedSize(22, 22)
         self.setToolTip(tip)
-        a = color.alpha()
-        rgba = f"rgba({color.red()},{color.green()},{color.blue()},{a / 255:.2f})"
-        near_white = min(color.red(), color.green(), color.blue()) > 230
-        edge = "1px solid #ccc" if near_white else "none"
-        self.setStyleSheet(f"""
-            QToolButton {{ border: {edge}; border-radius: 0px; background: {rgba}; }}
-            QToolButton:checked {{ border: 2px solid #222; }}
-        """)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("QToolButton { border: none; background: transparent; }")
+
+    def enterEvent(self, e):
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self.update()
+        super().leaveEvent(e)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        c = QPointF(self.width() / 2, self.height() / 2)
+        rad = 7.0 if not self.underMouse() else 8.0
+        sw = QRectF(c.x() - rad, c.y() - rad, 2 * rad, 2 * rad)
+        highlighter = self.color is not None and self.color.alpha() < 255 and not self.custom
+
+        if self.custom and self.color is None:
+            g = QConicalGradient(c, 90)
+            for i, hue in enumerate(range(0, 361, 60)):
+                g.setColorAt(i / 6, QColor.fromHsv(hue % 360, 255, 255))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(g))
+            p.drawEllipse(sw)
+            _fill(p, QColor("white"))
+            p.drawEllipse(c, 2.4, 2.4)
+        else:
+            col = QColor(self.color)
+            edge = QPen(QColor(20, 24, 40, 55), 1)
+            if highlighter:
+                col.setAlpha(255)      # show the neon hue at full strength on the dark bar
+                hr = sw.adjusted(0, 1.5, 0, -1.5)
+                p.setPen(edge)
+                p.setBrush(QBrush(col))
+                p.drawRoundedRect(hr, 3, 3)
+                # diagonal translucent band marks it as a highlighter
+                p.save()
+                p.setClipRect(hr)
+                _fill(p, QColor(255, 255, 255, 95))
+                p.drawPolygon(_poly((hr.left(), hr.bottom()), (hr.left() + 6, hr.bottom()),
+                                    (hr.left() + 12, hr.top()), (hr.left() + 6, hr.top())))
+                p.restore()
+            else:
+                p.setPen(edge)
+                p.setBrush(QBrush(col))
+                p.drawEllipse(sw)
+                if self.custom:   # small rainbow dot marks the custom slot
+                    g = QConicalGradient(QPointF(sw.right() - 1.5, sw.bottom() - 1.5), 90)
+                    for i, hue in enumerate(range(0, 361, 60)):
+                        g.setColorAt(i / 6, QColor.fromHsv(hue % 360, 255, 255))
+                    p.setPen(QPen(UI_BG, 1))
+                    p.setBrush(QBrush(g))
+                    p.drawEllipse(QPointF(sw.right() - 1.5, sw.bottom() - 1.5), 3.2, 3.2)
+        if self.isChecked():
+            ring = sw.adjusted(-2.8, -2.8, 2.8, 2.8)
+            p.setPen(QPen(QColor("#2B2F3A"), 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            if highlighter:
+                p.drawRoundedRect(ring.adjusted(0, 1.5, 0, -1.5), 5, 5)
+            else:
+                p.drawEllipse(ring)
+        p.end()
 
 
 class SizeBtn(QToolButton):
     def __init__(self, size_px: int):
         super().__init__()
         self.size_px = size_px
+        self.dot_color = QColor(UI_FG)
         self.setCheckable(True)
-        self.setFixedSize(23, 23)
+        self.setFixedSize(19, 24)
         self.setToolTip(f"Pen size {size_px}px")
-        self.setStyleSheet("""
-            QToolButton { border: 1px solid transparent; border-radius: 4px;
-                          background: transparent; }
-            QToolButton:hover { background: #e4e4e4; border-color: #c8c8c8; }
-            QToolButton:checked { background: #cfe3ff; border: 1px solid #4a90e2; }
-        """)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("QToolButton { border: none; background: transparent; }")
+
+    def enterEvent(self, e):
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self.update()
+        super().leaveEvent(e)
 
     def paintEvent(self, e):
-        super().paintEvent(e)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        d = min(3 + self.size_px * 0.7, 17)
-        p.setBrush(QBrush(QColor("#333")))
-        p.setPen(Qt.PenStyle.NoPen)
-        r = QRectF((self.width() - d) / 2, (self.height() - d) / 2, d, d)
-        p.drawEllipse(r)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        if self.isChecked():
+            p.setPen(QPen(QColor(124, 77, 255, 255), 1.5))
+            p.setBrush(QColor(124, 77, 255, 40))
+            p.drawRoundedRect(r, 6, 6)
+        elif self.underMouse():
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(20, 24, 40, 18))
+            p.drawRoundedRect(r, 6, 6)
+        d = min(3 + self.size_px * 0.55, 14)
+        col = QColor(self.dot_color)
+        col.setAlpha(255)
+        light = (0.3 * col.red() + 0.59 * col.green() + 0.11 * col.blue()) > 225
+        p.setPen(QPen(QColor(20, 24, 40, 90), 1) if light else Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(col))
+        p.drawEllipse(QRectF((self.width() - d) / 2, (self.height() - d) / 2, d, d))
+        p.end()
+
+
+def _separator(root):
+    line = QLabel()
+    line.setFixedHeight(1)
+    line.setStyleSheet("background: rgba(20,24,40,22); margin: 0 4px;")
+    root.addWidget(line)
+
+
+def _grip(text="• • •"):
+    grip = QLabel(text)
+    grip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    grip.setStyleSheet("color: rgba(20,24,40,70); font-size: 9px; background: transparent;")
+    grip.setFixedHeight(12)
+    return grip
+
+
+PANEL_STYLE = (
+    "{cls} {{ background: rgba(255,255,255,246); border: 1px solid rgba(20,24,40,40);"
+    " border-radius: {r}px; }}"
+    " QToolTip {{ color: #2B2F3A; background: #FFFFFF; border: 1px solid #ccc; }}")
 
 
 class Toolbar(QWidget):
+    COLS = 3
+
     def __init__(self, canvas):
         super().__init__(canvas)
         self.canvas = canvas
         self._drag = None
-        self.setStyleSheet(
-            "Toolbar { background: rgba(250,250,250,238); border: 1px solid #aaa;"
-            " border-radius: 10px; }")
+        self.setStyleSheet(PANEL_STYLE.format(cls="Toolbar", r=14))
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(2, 1, 2, 2)
-        root.setSpacing(1)
+        root.setContentsMargins(6, 3, 6, 8)
+        root.setSpacing(4)
 
-        def grid_of(widgets, cols=2, spacing=0):
+        def grid_of(widgets, cols=self.COLS, spacing=2):
             g = QGridLayout()
-            g.setSpacing(spacing)
+            g.setHorizontalSpacing(spacing)
+            g.setVerticalSpacing(spacing)
             for i, w in enumerate(widgets):
                 g.addWidget(w, i // cols, i % cols,
                             alignment=Qt.AlignmentFlag.AlignHCenter)
             root.addLayout(g)
 
-        def separator(color="#ccc"):
-            line = QLabel()
-            line.setFixedHeight(1)
-            line.setStyleSheet(f"background:{color};")
-            root.addWidget(line)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.addSpacing(20)
+        top.addWidget(_grip(), 1)
+        self.help_btn = FlatBtn("help", "Keyboard shortcuts  [?]", fixed=20)
+        self.help_btn.clicked.connect(canvas.toggle_help)
+        top.addWidget(self.help_btn)
+        root.addLayout(top)
 
-        grip = QLabel("⠿ ⠿ ⠿")
-        grip.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        grip.setStyleSheet("color:#999; font-size:9px;")
-        grip.setFixedHeight(10)
-        root.addWidget(grip)
-
-        self.mode_frozen = FlatBtn("❄", "Frozen mode")
-        self.mode_live = FlatBtn("▶", "Live mode")
+        # --- mode + done
+        self.mode_frozen = FlatBtn("frozen", "Frozen mode")
+        self.mode_live = FlatBtn("live", "Live mode")
         self.mode_frozen.clicked.connect(lambda: canvas.on_mode_btn(live=False))
         self.mode_live.clicked.connect(lambda: canvas.on_mode_btn(live=True))
-        grid_of([self.mode_frozen, self.mode_live])
-
-        done = FlatBtn("✔ Done", "Close canvas", fixed=24)
-        done.setFixedSize(56, 24)
-        done.setStyleSheet(done.styleSheet() +
-                           "QToolButton{background:#d9f2d9;font-size:11px;border-color:#9c9;}")
+        done = QToolButton()
+        done.setText("✓")
+        done.setToolTip("Done — close canvas")
+        done.setFixedSize(FlatBtn.SIZE, FlatBtn.SIZE)
+        done.setCursor(Qt.CursorShape.PointingHandCursor)
+        done.setStyleSheet(
+            "QToolButton { color: white; font-size: 17px; font-weight: bold; border: none;"
+            " border-radius: 8px; background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
+            " stop:0 #00E676, stop:1 #00B8D4); }"
+            " QToolButton:hover { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
+            " stop:0 #33FF99, stop:1 #18D8F0); }")
         done.clicked.connect(canvas.finish)
-        root.addWidget(done, alignment=Qt.AlignmentFlag.AlignHCenter)
+        grid_of([self.mode_frozen, self.mode_live, done])
+        _separator(root)
 
+        # --- pen sizes (dots shown in the current color)
         self.size_group = QButtonGroup(self)
-        size_widgets = []
+        self.size_btns = []
         for s in PEN_SIZES:
             b = SizeBtn(s)
             b.clicked.connect(lambda _, v=s: canvas.set_pen_size(v))
             self.size_group.addButton(b)
-            size_widgets.append(b)
+            self.size_btns.append(b)
             if s == canvas.pen_size:
                 b.setChecked(True)
-        grid_of(size_widgets)
-        separator()
+        grid_of(self.size_btns, cols=len(PEN_SIZES), spacing=0)
+        _separator(root)
 
+        # --- colors: vivid pen colors + custom, then neon highlighters
         self.color_group = QButtonGroup(self)
-        color_widgets = []
-        for ct, co in zip(TRANSPARENT_COLORS, OPAQUE_COLORS):
-            bt = ColorBtn(ct, "Transparent (highlighter)")
-            bt.clicked.connect(lambda _, col=ct: canvas.set_color(col))
-            self.color_group.addButton(bt)
-            color_widgets.append(bt)
-            bo = ColorBtn(co, "Opaque")
-            bo.clicked.connect(lambda _, col=co: canvas.set_color(col))
-            self.color_group.addButton(bo)
-            color_widgets.append(bo)
-            if co is OPAQUE_COLORS[0]:
-                bo.setChecked(True)
-        grid_of(color_widgets, spacing=3)
-        separator()
+        self.color_btns = []
+        opaque = []
+        for co in OPAQUE_COLORS:
+            b = ColorBtn(co, f"Pen color {co.name().upper()}")
+            b.clicked.connect(lambda _, col=co: canvas.set_color(col))
+            self.color_group.addButton(b)
+            self.color_btns.append(b)
+            opaque.append(b)
+        self.custom_btn = ColorBtn(None, "Custom color…", custom=True)
+        self.custom_btn.clicked.connect(self.pick_custom)
+        self.color_group.addButton(self.custom_btn)
+        opaque.append(self.custom_btn)
+        opaque[0].setChecked(True)
+        grid_of(opaque, cols=4, spacing=0)
 
+        hl = []
+        for ct in TRANSPARENT_COLORS:
+            b = ColorBtn(ct, "Highlighter (translucent)")
+            b.clicked.connect(lambda _, col=ct: canvas.set_color(col))
+            self.color_group.addButton(b)
+            self.color_btns.append(b)
+            hl.append(b)
+        grid_of(hl, cols=4, spacing=0)
+        _separator(root)
+
+        # --- tools (tooltips show the single-key shortcut)
         self.tool_group = QButtonGroup(self)
         self.tool_group.setExclusive(True)
         specs = [
-            (Tool.PEN, "∿", "Freehand pen"),
-            (Tool.LINE, "╱", "Line (Shift: 45° steps)"),
-            (Tool.PATH, "〽", "Polyline (click to add points, double/right-click to finish, ESC to cancel, Shift: 45°)"),
-            (Tool.HLINE, "━", "Horizontal line across screen (Shift+click = vertical)"),
-            (Tool.ARROW, "➝", "Arrow (Shift: 45° steps)"),
-            (Tool.DARROW, "↔", "Double arrow (Shift: 45° steps)"),
-            (Tool.RECT, "▭", "Rectangle (Shift: square)"),
-            (Tool.RECT_F, "▰", "Filled rectangle (Shift: square)"),
-            (Tool.ELLIPSE, "◯", "Ellipse (Shift: circle)"),
-            (Tool.ELLIPSE_F, "⬤", "Filled ellipse (Shift: circle)"),
-            (Tool.TEXT, "T", "Text (click to move, Enter to place, ESC to cancel)"),
-            (Tool.CHECK, "✓", "Green check mark"),
-            (Tool.CROSS, "✗", "Red cross mark"),
-            (Tool.AREA, "⬚", "Select area for copy/save (click to reset)"),
-            (Tool.ERASER, "🧽", "Eraser"),
-            (Tool.ZOOM, "🔭", "Zoom / color picker (wheel to zoom, drag to pan, Shift+click copies hex)"),
-            # --- extended tools ---
-            (Tool.SPOTLIGHT, "🔦", "Spotlight (highlight cursor area)"),
-            (Tool.LASER, "🔴", "Laser pointer (fades when idle)"),
-            (Tool.NUMBER, "①", "Step number stamp (right-click resets counter)"),
+            (Tool.PEN, "pen", "Freehand pen  [P]"),
+            (Tool.LINE, "line", "Line  [L]  (Shift: 45° steps)"),
+            (Tool.PATH, "path", "Polyline  [U]  (click to add points, double/right-click to finish, ESC to cancel, Shift: 45°)"),
+            (Tool.HLINE, "hline", "Horizontal line across screen  [-]  (Shift+click = vertical)"),
+            (Tool.ARROW, "arrow", "Arrow  [A]  (Shift: 45° steps)"),
+            (Tool.DARROW, "darrow", "Double arrow  [D]  (Shift: 45° steps)"),
+            (Tool.RECT, "rect", "Rectangle  [R]  (Shift: square)"),
+            (Tool.ELLIPSE, "ellipse", "Ellipse  [E]  (Shift: circle)"),
+            (Tool.TEXT, "text", "Text  [T]  (click to move, Enter to place, ESC to cancel)"),
+            (Tool.RECT_F, "rect_f", "Filled rectangle  (Shift: square)"),
+            (Tool.ELLIPSE_F, "ellipse_f", "Filled ellipse  (Shift: circle)"),
+            (Tool.NUMBER, "number", "Step number stamp  [N]  (right-click resets counter)"),
+            (Tool.CHECK, "check", "Green check mark  [V]"),
+            (Tool.CROSS, "cross", "Red cross mark"),
+            (Tool.ERASER, "eraser", "Eraser  [X]"),
+            (Tool.SPOTLIGHT, "spotlight", "Spotlight  [S]  (highlight cursor area)"),
+            (Tool.LASER, "laser", "Laser pointer  [O]  (fades when idle)"),
+            (Tool.ZOOM, "zoom", "Zoom / color picker  [Z]  (wheel to zoom, drag to pan, Shift+click copies hex)"),
+            (Tool.AREA, "area", "Select area for copy/save  [Q]  (click to reset)"),
+            (Tool.MOSAIC, "mosaic", "Mosaic  [M]  — drag over private info to pixelate it (frozen mode)"),
         ]
         self.tool_btns = {}
-        tool_widgets = []
-        
-        self.undo_btn = FlatBtn("↶", "Undo (Cmd+Z)")
-        self.undo_btn.clicked.connect(canvas.undo)
-        self.redo_btn = FlatBtn("↷", "Redo (Cmd+Shift+Z)")
-        self.redo_btn.clicked.connect(canvas.redo)
-
-        clear_btn = FlatBtn("🗑", "Clear all")
-        clear_btn.clicked.connect(canvas.clear_all)
-
-        for tool, glyph, tip in specs:
-            b = FlatBtn(glyph, tip, checkable=True)
+        for tool, icon, tip in specs:
+            b = FlatBtn(icon, tip, checkable=True)
             b.clicked.connect(lambda _, t=tool: canvas.set_tool(t))
             self.tool_group.addButton(b)
             self.tool_btns[tool] = b
 
-        # Drawing group
-        # Row pairs: pen+hline / line+path / arrows / rects / ellipses /
-        # text+number / check+cross
-        draw_order = [Tool.PEN, Tool.HLINE, Tool.LINE, Tool.PATH,
-                      Tool.ARROW, Tool.DARROW,
-                      Tool.RECT, Tool.RECT_F, Tool.ELLIPSE, Tool.ELLIPSE_F,
-                      Tool.TEXT, Tool.NUMBER, Tool.CHECK, Tool.CROSS]
-        grid_of([self.tool_btns[t] for t in draw_order])
-        separator("#000")
-        # Editing group: eraser/clear, undo/redo
-        grid_of([self.tool_btns[Tool.ERASER], clear_btn,
-                 self.undo_btn, self.redo_btn])
-        separator()
-        # Presentation group: spotlight / laser
-        grid_of([self.tool_btns[Tool.SPOTLIGHT], self.tool_btns[Tool.LASER]])
-        
-        # Arrow and filled-rect glyphs render small; bump their font size
-        for t in (Tool.ARROW, Tool.RECT_F):
-            self.tool_btns[t].setStyleSheet(
-                self.tool_btns[t].styleSheet() + "QToolButton{font-size:20px;}")
-        self.tool_btns[Tool.CHECK].setStyleSheet(
-            self.tool_btns[Tool.CHECK].styleSheet() + "QToolButton{color:#00a000; font-weight:bold; font-size:13px;}")
-        self.tool_btns[Tool.CROSS].setStyleSheet(
-            self.tool_btns[Tool.CROSS].styleSheet() + "QToolButton{color:#d20000; font-weight:bold; font-size:13px;}")
-        separator()
+        self.undo_btn = FlatBtn("undo", "Undo (Cmd+Z)")
+        self.undo_btn.clicked.connect(canvas.undo)
+        self.redo_btn = FlatBtn("redo", "Redo (Cmd+Shift+Z)")
+        self.redo_btn.clicked.connect(canvas.redo)
+        clear_btn = FlatBtn("clear", "Clear all  [Delete]")
+        clear_btn.clicked.connect(canvas.clear_all)
 
-        self.pause_btn = FlatBtn("🗗", "Pause: hide canvas, keep annotations (resume via ↩ on the strip)")
+        # Presentation toggles
+        self.fade_btn = FlatBtn("fade", "Fading ink  [F]  — pen & shapes vanish after a few seconds")
+        self.fade_btn.clicked.connect(canvas.toggle_fade)
+        self.board_btn = FlatBtn("board", "Board  [W] white  [K] black  [G] grid — click to cycle")
+        self.board_btn.clicked.connect(canvas.cycle_board)
+        self.timer_btn = FlatBtn("timer", "")
+        self.timer_btn.clicked.connect(canvas.toggle_countdown)
+        self.timer_btn.on_wheel = canvas.adjust_countdown
+        self.update_timer_tip(canvas.countdown_minutes)
+
+        # Drawing
+        grid_of([self.tool_btns[t] for t, _, _ in specs[:15]])
+        _separator(root)
+        # Editing
+        grid_of([self.undo_btn, self.redo_btn, clear_btn])
+        _separator(root)
+        # Presentation
+        grid_of([self.tool_btns[Tool.SPOTLIGHT], self.tool_btns[Tool.LASER],
+                 self.tool_btns[Tool.ZOOM],
+                 self.fade_btn, self.board_btn, self.timer_btn])
+        _separator(root)
+        # Capture / output
+        self.pause_btn = FlatBtn("pause", "Pause: hide canvas, keep annotations (resume via the strip or F6)")
         self.pause_btn.clicked.connect(canvas.pause)
-        action_btns = [self.tool_btns[Tool.AREA]]
-        action_btns.append(self.tool_btns[Tool.ZOOM])
-        action_btns.append(self.pause_btn)
-        for glyph, tip, fn in [
-            ("📋", "Copy screen/area to clipboard", canvas.copy_clip),
-            ("💾", "Save screen/area as image", canvas.save_file),
-            ("⚡", "Quick-save to Desktop (timestamped, no dialog)", canvas.quick_save),
+        action_btns = [self.tool_btns[Tool.AREA], self.tool_btns[Tool.MOSAIC]]
+        for icon, tip, fn in [
+            ("copy", "Copy screen/area to clipboard  [Cmd+C]", canvas.copy_clip),
+            ("save", "Save screen/area as image  [Cmd+S]", canvas.save_file),
+            ("quicksave", "Quick-save to Desktop (timestamped, no dialog)", canvas.quick_save),
         ]:
-            b = FlatBtn(glyph, tip)
+            b = FlatBtn(icon, tip)
             b.clicked.connect(fn)
             action_btns.append(b)
+        action_btns.append(self.pause_btn)
         grid_of(action_btns)
 
         self.tool_btns[Tool.PEN].setChecked(True)
+        self.on_color_changed(canvas.color)
         self.adjustSize()
 
-    MODE_ACTIVE_STYLE = """
-        QToolButton { border: 1px solid #e06050; border-radius: 4px; background: #ffd9d2; font-size: 16px; }
-        QToolButton:hover { background: #ffc4ba; }
-    """
-    MODE_IDLE_STYLE = """
-        QToolButton { border: 1px solid transparent; border-radius: 4px; background: transparent; font-size: 16px; }
-        QToolButton:hover { background: #e4e4e4; border-color: #c8c8c8; }
-    """
+    # ---- color feedback: pen icon, filled shapes and size dots follow the color
+    def on_color_changed(self, c: QColor):
+        solid = QColor(c)
+        solid.setAlpha(255)
+        for b in self.size_btns:
+            b.dot_color = solid
+            b.update()
+        for t in (Tool.PEN, Tool.RECT_F, Tool.ELLIPSE_F, Tool.NUMBER):
+            self.tool_btns[t].tint = solid
+            self.tool_btns[t].update()
+
+    # ---- keep the toolbar in step with keyboard shortcuts
+    def sync_tool(self, tool):
+        if tool in self.tool_btns:
+            self.tool_btns[tool].setChecked(True)
+
+    def sync_color(self, c: QColor):
+        for b in self.color_btns:
+            if b.color is not None and b.color.rgba() == c.rgba():
+                b.setChecked(True)
+                return
+
+    def sync_size(self, s: int):
+        for b in self.size_btns:
+            if b.size_px == s:
+                b.setChecked(True)
+
+    def sync_toggles(self):
+        c = self.canvas
+        self.fade_btn.highlight = c.fade_mode
+        self.board_btn.highlight = c.board is not None
+        self.timer_btn.highlight = c.countdown_end is not None
+        for b in (self.fade_btn, self.board_btn, self.timer_btn):
+            b.update()
+
+    def update_timer_tip(self, minutes: int):
+        self.timer_btn.setToolTip(
+            f"Countdown timer: {minutes} min — click to start/stop, scroll to change minutes")
+
+    def pick_custom(self):
+        from PyQt6.QtWidgets import QColorDialog
+        prev = self.custom_btn.color
+        if prev is not None:
+            self.canvas.set_color(prev)
+        dlg = QColorDialog(prev or QColor("#FF1744"), self.canvas)
+        dlg.setOption(QColorDialog.ColorDialogOption.DontUseNativeDialog, True)
+        dlg.setOption(QColorDialog.ColorDialogOption.ShowAlphaChannel, True)
+        dlg.setWindowTitle("Custom color")
+        dlg.colorSelected.connect(self._apply_custom)
+        if prev is None:
+            # cancelled before ever picking: fall back to the first swatch
+            dlg.rejected.connect(lambda: (self.color_btns[0].setChecked(True),
+                                          self.canvas.set_color(OPAQUE_COLORS[0])))
+        self._color_dlg = dlg
+        dlg.show()
+        join_active_space(dlg)
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _apply_custom(self, c: QColor):
+        if not c.isValid():
+            return
+        self.custom_btn.color = QColor(c)
+        self.custom_btn.setToolTip(f"Custom color {c.name().upper()} (click to change)")
+        self.custom_btn.setChecked(True)
+        self.custom_btn.update()
+        self.canvas.set_color(QColor(c))
 
     def set_mode_indicator(self, live: bool):
-        self.mode_frozen.setStyleSheet(self.MODE_IDLE_STYLE if live else self.MODE_ACTIVE_STYLE)
-        self.mode_live.setStyleSheet(self.MODE_ACTIVE_STYLE if live else self.MODE_IDLE_STYLE)
+        self.mode_frozen.highlight = not live
+        self.mode_live.highlight = live
+        self.mode_frozen.update()
+        self.mode_live.update()
 
     def set_live_mode(self, live: bool):
-        for t in (Tool.ZOOM, Tool.SPOTLIGHT):
+        for t in LIVE_DISABLED_TOOLS:
             self.tool_btns[t].setEnabled(not live)
             tip = self.tool_btns[t].toolTip()
             base = tip.split(" (")[0]
@@ -478,7 +1032,27 @@ class Canvas(QWidget):
         self.flash_timer.setSingleShot(True)
         self.flash_timer.timeout.connect(self._clear_flash)
 
+        # --- borrowed from ZoomIt / gInk / Presentify
+        self.board = None               # None | "white" | "black" | "grid"
+        self.fade_mode = False          # fading ink
+        self.fading: list = []          # [QPicture, t_release]
+        self.fade_timer = QTimer(self)
+        self.fade_timer.setInterval(33)
+        self.fade_timer.timeout.connect(self._fade_tick)
+        self.countdown_minutes = 5
+        self.countdown_end: float | None = None
+        self.countdown_timer = QTimer(self)
+        self.countdown_timer.setInterval(250)
+        self.countdown_timer.timeout.connect(self._countdown_tick)
+        self.show_help = False
+
         self.toolbar = Toolbar(self)
+        for seq, fn in ((QKeySequence.StandardKey.Copy, self.copy_clip),
+                        (QKeySequence.StandardKey.Save, self.save_file)):
+            sc_ = QShortcut(seq, self, fn)
+            # only when the canvas itself has focus, so Cmd+C still copies
+            # text inside an open text box
+            sc_.setContext(Qt.ShortcutContext.WidgetShortcut)
         QShortcut(QKeySequence.StandardKey.Undo, self, self.undo)
         QShortcut(QKeySequence.StandardKey.Redo, self, self.redo)
 
@@ -521,7 +1095,6 @@ class Canvas(QWidget):
             QApplication.processEvents()
             import time
             time.sleep(0.15)
-
             self.screenshot = screen.grabWindow(0)
             if self.screenshot.isNull() or self.screenshot.width() == 0:
                 self.launcher.show_error("Screen capture failed. Grant permission in System Settings -> Privacy & Security -> Screen Recording, then restart.")
@@ -541,7 +1114,7 @@ class Canvas(QWidget):
         
         self.toolbar.set_live_mode(live)
         self.toolbar.set_mode_indicator(live)
-        if live and self.tool in (Tool.ZOOM, Tool.SPOTLIGHT):
+        if live and self.tool in LIVE_DISABLED_TOOLS:
             self.set_tool(Tool.PEN)
             self.toolbar.tool_btns[Tool.PEN].setChecked(True)
             
@@ -556,16 +1129,19 @@ class Canvas(QWidget):
         if self.text_edit:
             self.text_edit.deleteLater()
             self.text_edit = None
-        self.hide()
+        # Show the launcher BEFORE hiding the canvas so the app never has
+        # zero visible windows; otherwise macOS hands focus to another
+        # app's window and may switch Spaces to reach it.
         self.launcher.show_idle()
+        self.hide()
 
     def pause(self):
         if self.text_edit:
             self.text_edit.commit()
         if self.path_vertices:
             self.finish_path()
+        self.launcher.show_paused()  # before hide(): see finish()
         self.hide()
-        self.launcher.show_paused()
 
     def resume(self):
         self.show()
@@ -586,7 +1162,8 @@ class Canvas(QWidget):
         if self.tool == Tool.PATH and tool != Tool.PATH:
             self.finish_path()   # commit in-progress polyline when switching tools
         self.tool = tool
-        if tool not in (Tool.ZOOM, Tool.AREA, Tool.SPOTLIGHT, Tool.LASER, Tool.NUMBER):
+        if tool not in (Tool.ZOOM, Tool.AREA, Tool.SPOTLIGHT, Tool.LASER, Tool.NUMBER,
+                        Tool.MOSAIC):
             self.last_draw_tool = tool
         if tool != Tool.ZOOM and self.zoom != 1.0:
             self.zoom, self.zoom_off = 1.0, QPointF(0, 0)
@@ -594,6 +1171,8 @@ class Canvas(QWidget):
 
     def set_color(self, c: QColor):
         self.color = c
+        if hasattr(self, 'toolbar'):
+            self.toolbar.on_color_changed(c)
 
     def set_pen_size(self, s: int):
         self.pen_size = s
@@ -634,6 +1213,7 @@ class Canvas(QWidget):
             self.update_history_buttons()
 
     def clear_all(self):
+        self.fading.clear()
         self.push_undo()
         self.annot.fill(Qt.GlobalColor.transparent)
         self.update()
@@ -657,6 +1237,7 @@ class Canvas(QWidget):
         else:
             out = self.screenshot.copy()
             p = QPainter(out)
+            self.draw_board(p)
             p.drawPixmap(0, 0, self.annot)
             p.end()
         if self.area and self.area.width() > 4 and self.area.height() > 4:
@@ -762,6 +1343,12 @@ class Canvas(QWidget):
         self.update()
 
     def wheelEvent(self, e):
+        mods = e.modifiers()
+        if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
+            dy = e.angleDelta().y()
+            if dy:
+                self.step_pen_size(1 if dy > 0 else -1)
+            return
         if self.tool == Tool.ZOOM:
             factor = 1.2 if e.angleDelta().y() > 0 else 1 / 1.2
             self.zoom_at(e.position(), self.zoom * factor)
@@ -940,6 +1527,20 @@ class Canvas(QWidget):
         if self.tool == Tool.ERASER:
             self.update()
             return
+        if self.tool == Tool.MOSAIC:
+            end = constrain_square(self.start_pt, ipos) if shift_down() else ipos
+            self.pixelate(QRectF(self.start_pt, end).normalized())
+            return
+        if self.fade_mode and self.tool in FADE_TOOLS:
+            pic = QPicture()
+            p = QPainter(pic)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            self.draw_shape(p, final=True)
+            p.end()
+            self.fading.append([pic, time.monotonic()])
+            self.fade_timer.start()
+            self.update()
+            return
 
         self.push_undo()
         p = QPainter(self.annot)
@@ -1071,9 +1672,26 @@ class Canvas(QWidget):
         p.scale(self.zoom, self.zoom)
         if self.screenshot:
             p.drawPixmap(0, 0, self.screenshot)
+        self.draw_board(p)
         p.drawPixmap(0, 0, self.annot)
+
+        if self.fading and not suppress:
+            now = time.monotonic()
+            for pic, t0 in self.fading:
+                age = now - t0
+                p.setOpacity(1.0 if age < FADE_HOLD
+                             else max(0.0, 1 - (age - FADE_HOLD) / FADE_OUT))
+                p.drawPicture(0, 0, pic)
+            p.setOpacity(1.0)
+
+        if self.drawing and self.tool == Tool.MOSAIC:
+            end = constrain_square(self.start_pt, self.cur_pt) if shift_down() else self.cur_pt
+            r = QRectF(self.start_pt, end).normalized()
+            p.fillRect(r, QBrush(QColor(255, 255, 255, 90), Qt.BrushStyle.Dense5Pattern))
+            self.draw_area_rect(p, r)
         
-        if self.drawing and self.tool not in (Tool.ERASER, Tool.AREA, Tool.SPOTLIGHT, Tool.LASER, Tool.NUMBER):
+        if self.drawing and self.tool not in (Tool.ERASER, Tool.AREA, Tool.SPOTLIGHT, Tool.LASER,
+                                              Tool.NUMBER, Tool.MOSAIC):
             self.draw_shape(p, final=False)
 
         # H/V line preview: translucent aiming line follows the cursor
@@ -1150,6 +1768,10 @@ class Canvas(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(self.cursor_pos, w / 2, w / 2)
 
+        self.draw_countdown(p)
+        if self.show_help:
+            self.draw_help(p)
+
         if self.flash_text:
             self.draw_info(p, f"  {self.flash_text}  ")
         elif self.tool == Tool.ZOOM:
@@ -1181,12 +1803,18 @@ class Canvas(QWidget):
         x = (self.width() - w) / 2
         y = self.height() - h - 14
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(30, 30, 30, 200))
-        p.drawRoundedRect(QRectF(x, y, w, h), 6, 6)
-        p.setPen(QColor(255, 255, 255))
+        p.setPen(QPen(QColor(20, 24, 40, 40), 1))
+        p.setBrush(QColor(255, 255, 255, 240))
+        p.drawRoundedRect(QRectF(x, y, w, h), 8, 8)
+        p.setPen(QColor("#2B2F3A"))
         p.drawText(QRectF(x, y, w, h), Qt.AlignmentFlag.AlignCenter, text)
 
     def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape and self.show_help:
+            self.toggle_help()
+            return
+        if e.key() != Qt.Key.Key_Escape and self.handle_shortcut(e):
+            return
         if e.key() == Qt.Key.Key_Escape:
             if self.tool == Tool.PATH and self.path_vertices:
                 self.path_vertices.clear()   # abandon in-progress polyline
@@ -1202,34 +1830,306 @@ class Canvas(QWidget):
             super().keyPressEvent(e)
 
 
+    # ================================================================
+    # Features borrowed from ZoomIt / gInk / Presentify
+    # ================================================================
+
+    COLOR_NAMES = ["Red", "Orange", "Yellow", "Green", "Teal", "Sky", "Blue",
+                   "Purple", "Pink", "Black", "White"]
+    HL_NAMES = ["Yellow", "Green", "Cyan", "Blue", "Pink", "Orange", "Red", "Violet"]
+
+    # ---- tool / color / size selection that keeps the toolbar in sync
+    def select_tool(self, tool: Tool, label: str = ""):
+        if self.live and tool in LIVE_DISABLED_TOOLS:
+            self.flash("Needs frozen mode", 1200)
+            return
+        self.set_tool(tool)
+        self.toolbar.sync_tool(tool)
+        if label:
+            self.flash(label, 900)
+
+    def select_color(self, c: QColor, label: str):
+        self.set_color(QColor(c))
+        self.toolbar.sync_color(c)
+        self.flash(label, 900)
+
+    def step_pen_size(self, d: int):
+        i = min(range(len(PEN_SIZES)), key=lambda k: abs(PEN_SIZES[k] - self.pen_size))
+        i = max(0, min(len(PEN_SIZES) - 1, i + d))
+        self.set_pen_size(PEN_SIZES[i])
+        self.toolbar.sync_size(PEN_SIZES[i])
+        self.flash(f"Pen size {PEN_SIZES[i]}px", 800)
+
+    # ---- mosaic (ZoomIt blur pen / CleanShot pixelate)
+    def pixelate(self, r: QRectF):
+        if not self.screenshot or r.width() < 4 or r.height() < 4:
+            self.update()
+            return
+        dpr = self.screenshot.devicePixelRatio()
+        dev = QRect(int(r.x() * dpr), int(r.y() * dpr),
+                    int(r.width() * dpr), int(r.height() * dpr))
+        dev = dev.intersected(QRect(0, 0, self.screenshot.width(), self.screenshot.height()))
+        if dev.width() < 2 or dev.height() < 2:
+            return
+        src = self.screenshot.toImage().copy(dev)
+        src.setDevicePixelRatio(1)
+        ann = self.annot.toImage().copy(dev)
+        ann.setDevicePixelRatio(1)
+        p = QPainter(src)
+        p.drawImage(0, 0, ann)            # pixelate what the viewer sees
+        p.end()
+        block = max(6, int((6 + self.pen_size) * dpr))
+        small = src.scaled(max(1, dev.width() // block), max(1, dev.height() // block),
+                           Qt.AspectRatioMode.IgnoreAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation)
+        big = small.scaled(dev.width(), dev.height(),
+                           Qt.AspectRatioMode.IgnoreAspectRatio,
+                           Qt.TransformationMode.FastTransformation)
+        big.setDevicePixelRatio(dpr)
+        self.push_undo()
+        p = QPainter(self.annot)
+        p.drawImage(QPointF(dev.x() / dpr, dev.y() / dpr), big)
+        p.end()
+        self.update()
+
+    # ---- whiteboard / blackboard / grid (ZoomIt W / K)
+    def draw_board(self, p: QPainter):
+        if not self.board:
+            return
+        r = QRectF(0, 0, self.width(), self.height())
+        if self.board == "black":
+            p.fillRect(r, QColor("#16181D"))
+            return
+        p.fillRect(r, QColor("#FFFFFF") if self.board == "white" else QColor("#FCFCF8"))
+        if self.board == "grid":
+            step = 32
+            for i, x in enumerate(range(0, int(r.width()) + 1, step)):
+                p.setPen(QPen(QColor(0, 120, 255, 70 if i % 4 == 0 else 32), 1))
+                p.drawLine(QPointF(x + 0.5, 0), QPointF(x + 0.5, r.height()))
+            for i, y in enumerate(range(0, int(r.height()) + 1, step)):
+                p.setPen(QPen(QColor(0, 120, 255, 70 if i % 4 == 0 else 32), 1))
+                p.drawLine(QPointF(0, y + 0.5), QPointF(r.width(), y + 0.5))
+
+    def set_board(self, board):
+        self.board = board
+        self.toolbar.sync_toggles()
+        self.flash(BOARD_NAMES[board], 1000)
+        self.update()
+
+    def cycle_board(self):
+        self.set_board(BOARDS[(BOARDS.index(self.board) + 1) % len(BOARDS)])
+
+    def toggle_board(self, board):
+        self.set_board(None if self.board == board else board)
+
+    # ---- fading ink (gInk / Presentify)
+    def toggle_fade(self):
+        self.fade_mode = not self.fade_mode
+        self.toolbar.sync_toggles()
+        self.flash("Fading ink ON — strokes vanish after a few seconds"
+                   if self.fade_mode else "Fading ink OFF", 1400)
+
+    def _fade_tick(self):
+        now = time.monotonic()
+        self.fading = [f for f in self.fading if now - f[1] < FADE_HOLD + FADE_OUT]
+        if not self.fading:
+            self.fade_timer.stop()
+        self.update()
+
+    # ---- countdown timer (ZoomIt break timer)
+    def toggle_countdown(self):
+        if self.countdown_end is not None:
+            self.countdown_end = None
+            self.countdown_timer.stop()
+            self.flash("Timer stopped", 900)
+        else:
+            self.countdown_end = time.monotonic() + self.countdown_minutes * 60
+            self.countdown_timer.start()
+        self.toolbar.sync_toggles()
+        self.update()
+
+    def adjust_countdown(self, steps: int):
+        self.countdown_minutes = max(1, min(90, self.countdown_minutes + steps))
+        self.toolbar.update_timer_tip(self.countdown_minutes)
+        if self.countdown_end is not None:
+            self.countdown_end = time.monotonic() + self.countdown_minutes * 60
+        self.flash(f"Timer: {self.countdown_minutes} min", 900)
+
+    def _countdown_tick(self):
+        if self.countdown_end is None or time.monotonic() - self.countdown_end > 8:
+            self.countdown_end = None
+            self.countdown_timer.stop()
+            self.toolbar.sync_toggles()
+        self.update()
+
+    def draw_countdown(self, p: QPainter):
+        if self.countdown_end is None:
+            return
+        left = self.countdown_end - time.monotonic()
+        font = QFont()
+        font.setPixelSize(34)
+        font.setBold(True)
+        p.setFont(font)
+        if left > 0:
+            secs = int(math.ceil(left))
+            text = f"{secs // 60:02d}:{secs % 60:02d}"
+            bg = (QColor(255, 255, 255, 240) if left > 60 else
+                  QColor(255, 109, 0, 235) if left > 10 else QColor(255, 23, 68, 240))
+            p.setOpacity(1.0)
+        else:
+            text = "Time's up!"
+            bg = QColor(255, 23, 68, 240)
+            p.setOpacity(0.55 + 0.45 * abs(math.sin(time.monotonic() * 3)))
+        fm = p.fontMetrics()
+        w, h = fm.horizontalAdvance(text) + 44, fm.height() + 18
+        r = QRectF((self.width() - w) / 2, 22, w, h)
+        p.setPen(QPen(QColor(20, 24, 40, 45), 1))
+        p.setBrush(bg)
+        p.drawRoundedRect(r, h / 2, h / 2)
+        p.setPen(QColor("#2B2F3A") if bg.red() == 255 and bg.green() == 255 else QColor("white"))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
+        p.setOpacity(1.0)
+
+    # ---- shortcut cheat sheet
+    HELP = [
+        ("Draw", [("P", "Pen"), ("L", "Line"), ("U", "Polyline"), ("-", "Full-width line"),
+                  ("A", "Arrow"), ("D", "Double arrow"), ("R", "Rectangle"),
+                  ("E", "Ellipse"), ("T", "Text"), ("N", "Step number"),
+                  ("V", "Check mark"), ("X", "Eraser")]),
+        ("Present", [("S", "Spotlight"), ("O", "Laser pointer"), ("Z", "Zoom"),
+                     ("F", "Fading ink on/off"), ("W", "Whiteboard"), ("K", "Blackboard"),
+                     ("G", "Grid paper")]),
+        ("Color & size", [("1 – 9, 0", "Pen colors"), ("H", "Next highlighter"),
+                          ("[  ]", "Pen size −/+"), ("⌘ + scroll", "Pen size")]),
+        ("Capture", [("Q", "Select area"), ("M", "Mosaic / pixelate"), ("⌘C", "Copy"),
+                     ("⌘S", "Save")]),
+        ("Edit", [("⌘Z / ⇧⌘Z", "Undo / redo"), ("Delete", "Clear all"),
+                  ("Esc", "Close"), ("?", "This help"), ("F6", "Start / pause (global)")]),
+    ]
+
+    def toggle_help(self):
+        self.show_help = not self.show_help
+        self.update()
+
+    def draw_help(self, p: QPainter):
+        cols = [self.HELP[:2], self.HELP[2:]]
+        kf, lf, hf = QFont(), QFont(), QFont()
+        kf.setPixelSize(13); kf.setBold(True)
+        lf.setPixelSize(13)
+        hf.setPixelSize(12); hf.setBold(True); hf.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.2)
+        row_h, key_w, lab_w, pad = 24, 96, 170, 28
+        heights = [sum(30 + row_h * len(items) for _, items in col) for col in cols]
+        W = pad * 2 + len(cols) * (key_w + lab_w) + 30
+        H = pad * 2 + 34 + max(heights)
+        x0, y0 = (self.width() - W) / 2, (self.height() - H) / 2
+        p.setPen(QPen(QColor(20, 24, 40, 40), 1))
+        p.setBrush(QColor(255, 255, 255, 246))
+        p.drawRoundedRect(QRectF(x0, y0, W, H), 18, 18)
+        tf = QFont(); tf.setPixelSize(18); tf.setBold(True)
+        p.setFont(tf)
+        p.setPen(QColor("#2B2F3A"))
+        p.drawText(QRectF(x0 + pad, y0 + pad - 4, W, 26), "Keyboard shortcuts")
+        p.setFont(lf)
+        p.setPen(QColor(20, 24, 40, 120))
+        p.drawText(QRectF(x0, y0 + pad - 4, W - pad, 26),
+                   Qt.AlignmentFlag.AlignRight, "Esc or ? to close")
+        for ci, col in enumerate(cols):
+            x = x0 + pad + ci * (key_w + lab_w + 30)
+            y = y0 + pad + 34
+            for title, items in col:
+                p.setFont(hf)
+                p.setPen(QColor("#7C4DFF"))
+                p.drawText(QRectF(x, y, key_w + lab_w, 22), title.upper())
+                y += 30
+                for k, label in items:
+                    p.setFont(kf)
+                    kw = p.fontMetrics().horizontalAdvance(k) + 16
+                    kr = QRectF(x, y, max(26, kw), 20)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(124, 77, 255, 28))
+                    p.drawRoundedRect(kr, 5, 5)
+                    p.setPen(QColor("#4A2DB8"))
+                    p.drawText(kr, Qt.AlignmentFlag.AlignCenter, k)
+                    p.setFont(lf)
+                    p.setPen(QColor("#2B2F3A"))
+                    p.drawText(QRectF(x + key_w, y, lab_w, 20),
+                               Qt.AlignmentFlag.AlignVCenter, label)
+                    y += row_h
+
+    # ---- single-key shortcuts (ZoomIt style)
+    def handle_shortcut(self, e) -> bool:
+        mods = e.modifiers() & ~(Qt.KeyboardModifier.ShiftModifier |
+                                 Qt.KeyboardModifier.KeypadModifier)
+        if mods:
+            return False
+        k = e.key()
+        K = Qt.Key
+        tools = {
+            K.Key_P: (Tool.PEN, "Pen"), K.Key_L: (Tool.LINE, "Line"),
+            K.Key_U: (Tool.PATH, "Polyline"), K.Key_Minus: (Tool.HLINE, "Full-width line"),
+            K.Key_A: (Tool.ARROW, "Arrow"), K.Key_D: (Tool.DARROW, "Double arrow"),
+            K.Key_R: (Tool.RECT, "Rectangle"), K.Key_E: (Tool.ELLIPSE, "Ellipse"),
+            K.Key_T: (Tool.TEXT, "Text"), K.Key_N: (Tool.NUMBER, "Step number"),
+            K.Key_V: (Tool.CHECK, "Check mark"), K.Key_X: (Tool.ERASER, "Eraser"),
+            K.Key_S: (Tool.SPOTLIGHT, "Spotlight"), K.Key_O: (Tool.LASER, "Laser"),
+            K.Key_Z: (Tool.ZOOM, "Zoom"), K.Key_Q: (Tool.AREA, "Select area"),
+            K.Key_M: (Tool.MOSAIC, "Mosaic"),
+        }
+        if k in tools:
+            self.select_tool(*tools[k])
+        elif K.Key_1 <= k <= K.Key_9 or k == K.Key_0:
+            i = 9 if k == K.Key_0 else k - K.Key_1
+            self.select_color(OPAQUE_COLORS[i], self.COLOR_NAMES[i])
+        elif k == K.Key_H:
+            cur = next((i for i, c in enumerate(TRANSPARENT_COLORS)
+                        if c.rgba() == QColor(self.color).rgba()), -1)
+            i = (cur + 1) % len(TRANSPARENT_COLORS)
+            self.select_color(TRANSPARENT_COLORS[i], f"Highlighter: {self.HL_NAMES[i]}")
+        elif k == K.Key_BracketLeft:
+            self.step_pen_size(-1)
+        elif k == K.Key_BracketRight:
+            self.step_pen_size(1)
+        elif k == K.Key_F:
+            self.toggle_fade()
+        elif k == K.Key_W:
+            self.toggle_board("white")
+        elif k == K.Key_K:
+            self.toggle_board("black")
+        elif k == K.Key_G:
+            self.toggle_board("grid")
+        elif k in (K.Key_Delete, K.Key_Backspace):
+            self.clear_all()
+            self.flash("Cleared (Cmd+Z to undo)", 1200)
+        elif k in (K.Key_Question, K.Key_Slash):
+            self.toggle_help()
+        else:
+            return False
+        return True
+
 # ---------------------------------------------------------------- launcher
 
 class Launcher(QWidget):
     def __init__(self):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
         self.setWindowTitle("ScreenChalk")
-        self.setStyleSheet(
-            "Launcher { background: rgba(250,250,250,238); border: 1px solid #aaa; border-radius: 8px; }")
+        self.setStyleSheet(PANEL_STYLE.format(cls="Launcher", r=12))
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.busy = False
         self.paused = False
         self._press_pos = None
         self.canvas = Canvas(self)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(3, 2, 3, 3)
-        lay.setSpacing(1)
-        grip = QLabel("⠿")
-        grip.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        grip.setStyleSheet("color:#999; font-size:9px;")
-        grip.setFixedHeight(10)
-        lay.addWidget(grip)
-        frozen = FlatBtn("❄", "Start frozen: capture the screen as a still canvas")
+        lay.setContentsMargins(4, 2, 4, 5)
+        lay.setSpacing(2)
+        lay.addWidget(_grip("• •"))
+        frozen = FlatBtn("frozen", "Start frozen: capture the screen as a still canvas (F6)")
         frozen.clicked.connect(lambda: self.start_mode(live=False))
-        live = FlatBtn("▶", "Start live: draw over the moving screen")
+        live = FlatBtn("live", "Start live: draw over the moving screen")
         live.clicked.connect(lambda: self.start_mode(live=True))
-        resume = FlatBtn("↩", "Resume drawing (annotations kept)")
-        resume.setStyleSheet(resume.styleSheet() + "QToolButton{background:#d9f2d9;border-color:#9c9;}")
+        resume = FlatBtn("resume", "Resume drawing (annotations kept, F6)")
+        resume.highlight = True
         resume.clicked.connect(self.on_resume)
         resume.hide()
         self.btn_frozen, self.btn_live, self.btn_resume = frozen, live, resume
@@ -1256,9 +2156,21 @@ class Launcher(QWidget):
         from PyQt6.QtWidgets import QMenu
         menu = QMenu(self)
         quit_act = QAction("Quit", menu)
-        quit_act.triggered.connect(QApplication.quit)
         menu.addAction(quit_act)
-        menu.exec(e.globalPos())
+        # Accessory apps are often inactive here; activate first so the
+        # first click on the menu item isn't swallowed as an activation click.
+        if HAS_APPKIT:
+            try:
+                NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+            except Exception:
+                pass
+        self.activateWindow()
+        chosen = menu.exec(e.globalPos())
+        if chosen is quit_act:
+            # Quit after the menu's nested event loop has fully unwound.
+            # exit() (unlike Qt 6 quit()) does not first negotiate closing
+            # every window, which could silently cancel the first attempt.
+            QTimer.singleShot(0, lambda: QApplication.instance().exit(0))
 
     def show_idle(self):
         self.paused = False
@@ -1282,24 +2194,41 @@ class Launcher(QWidget):
 
     def on_resume(self):
         self.paused = False
+        self.canvas.resume()  # show the canvas first, then hide the launcher
         self.hide()
-        self.canvas.resume()
 
     def start_mode(self, live: bool):
         if self.busy or self.paused or self.canvas.isVisible():
             return
         self.busy = True
-        self.hide()
+        # Go invisible instead of hide(): a hidden launcher leaves the app
+        # with no visible window during the delay, so macOS activates some
+        # other app's window and can jump to that window's Space.
+        self.setWindowOpacity(0.0)
         QTimer.singleShot(300, lambda: self._begin(live))
 
     def _begin(self, live: bool):
         self.canvas.begin(live=live)
         self.busy = False
+        if self.canvas.isVisible():
+            self.hide()
+        self.setWindowOpacity(1.0)
         if not self.canvas.isVisible():
             self.show()
 
+    def paintEvent(self, e):
+        # Paint the rounded dark panel ourselves: the window is translucent
+        # so the corners outside the rounded rect stay see-through.
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(20, 24, 40, 40), 1))
+        p.setBrush(QBrush(UI_BG))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+        p.end()
+
     def show_error(self, msg: str):
         from PyQt6.QtWidgets import QMessageBox
+        self.setWindowOpacity(1.0)
         self.show()
         QMessageBox.warning(self, "ScreenChalk", msg)
 
