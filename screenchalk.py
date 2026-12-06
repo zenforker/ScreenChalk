@@ -124,12 +124,12 @@ OPAQUE_COLORS = [
     QColor("#FF6D00"),  # orange
     QColor("#FFD600"),  # yellow
     QColor("#00E676"),  # green
-    QColor("#1DE9B6"),  # teal
-    QColor("#00B0FF"),  # sky
     QColor("#2962FF"),  # blue
     QColor("#D500F9"),  # purple
-    QColor("#FF4081"),  # pink
     QColor("#000000"),  # black
+    QColor("#555A64"),  # dark gray
+    QColor("#9AA0A8"),  # gray
+    QColor("#D3D6DB"),  # light gray
     QColor("#FFFFFF"),  # white
 ]
 # Neon highlighter colors (translucent, shown as rounded-square swatches)
@@ -1834,8 +1834,8 @@ class Canvas(QWidget):
     # Features borrowed from ZoomIt / gInk / Presentify
     # ================================================================
 
-    COLOR_NAMES = ["Red", "Orange", "Yellow", "Green", "Teal", "Sky", "Blue",
-                   "Purple", "Pink", "Black", "White"]
+    COLOR_NAMES = ["Red", "Orange", "Yellow", "Green", "Blue", "Purple",
+                   "Black", "Dark gray", "Gray", "Light gray", "White"]
     HL_NAMES = ["Yellow", "Green", "Cyan", "Blue", "Pink", "Orange", "Red", "Violet"]
 
     # ---- tool / color / size selection that keeps the toolbar in sync

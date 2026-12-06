@@ -20,7 +20,7 @@ Single-file Python app built on PyQt6. No Electron, no background services.
 - **Drawing tools** — freehand pen, line, polyline (TradingView-style path),
   full-width horizontal/vertical line, arrow, double arrow, rectangle,
   ellipse (outline/filled), text, check / cross stamps, step-number stamps
-- **Colors** — 11 vivid pen colors + a custom color picker, 8 neon
+- **Colors** — 6 vivid pen colors, black, three grays and white, plus a custom color picker, 8 neon
   highlighter colors, five pen sizes (also scales text, stamps, and numbers).
   The pen icon, filled-shape icons and size dots preview the current color
 - **Editing** — eraser, clear all, undo/redo (40 steps) with
