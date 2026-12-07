@@ -79,6 +79,8 @@ def join_active_space(widget):
             )
             ns_window.setLevel_(NSScreenSaverWindowLevel)
             ns_window.setHidesOnDeactivate_(False)
+            if widget.windowFlags() & Qt.WindowType.NoDropShadowWindowHint:
+                ns_window.setHasShadow_(False)
     except Exception:
         pass
 
@@ -987,7 +989,13 @@ class Toolbar(QWidget):
 
 class Canvas(QWidget):
     def __init__(self, launcher):
-        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+        # No drop shadow: macOS derives a window's shadow from its opaque
+        # pixels and does not recompute it when content moves. On the
+        # translucent live canvas the toolbar is the only opaque content,
+        # so dragging the toolbar left a toolbar-shaped ghost behind.
+        super().__init__(None, Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.WindowStaysOnTopHint
+                         | Qt.WindowType.NoDropShadowWindowHint)
         self.launcher = launcher
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
