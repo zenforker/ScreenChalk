@@ -65,6 +65,13 @@ macOS will require you to grant permissions to your terminal (or Python):
 Both are under *System Settings -> Privacy & Security*. Restart the app after
 granting.
 
+Until Screen Recording is granted, ScreenChalk will not start drawing: the
+start buttons (and F6) are disabled, an orange **!** button appears on the
+strip, and the Screen Recording settings page opens. Click **!** to open it
+again. The strip unlocks by itself once the permission takes effect. Without
+this, macOS captures only the desktop wallpaper, and its permission dialog
+would open under the full-screen canvas where it can't be clicked.
+
 ## Usage
 
 A small floating strip appears at the top-right of your screen (drag to move,
@@ -73,13 +80,16 @@ right-click to quit):
 - **snowflake** start in frozen mode &nbsp; **play** start in live mode
   &nbsp; **resume** (shown while paused)
 
-While drawing, a compact vertical toolbar sits on the left (drag by the
-• • • handle). Top to bottom: mode buttons (click the highlighted one to stop,
-the other to switch modes) and Done, pen sizes, color palette, drawing tools,
-editing tools, presentation tools, and capture / export actions. Hover any
-button to see its tooltip and shortcut key.
+While drawing, a narrow two-column toolbar sits on the left (drag by the
+• • handle). Top to bottom: help (**?**) and Done, pen sizes, the color
+button, drawing tools, editing tools, presentation tools, and capture /
+export actions. The color button shows the current color; click it to open
+the color panel beside the toolbar (picking a color, clicking elsewhere or
+Esc closes it). The mode is chosen on the strip before you start; to switch
+modes, click Done and start again. Hover any button to see its tooltip and
+shortcut key.
 
-<img src="docs/toolbar.png" alt="Toolbar" width="110">
+<img src="docs/toolbar.png" alt="Toolbar" width="46">
 
 ### Keyboard shortcuts
 
@@ -101,7 +111,7 @@ Press **?** while drawing to show this list on screen.
 | X | Eraser | [ / ] | Pen size −/+ (also Cmd+scroll) |
 | Cmd+Z / Cmd+Shift+Z | Undo / redo | Delete | Clear all (undoable) |
 | Cmd+C | Copy image | Cmd+S | Save image |
-| Esc | Close help / cancel / close canvas | F6 | Start / pause / resume (global) |
+| Esc | Close color panel / help / cancel / close canvas | F6 | Start / pause / resume (global) |
 
 ### Tool notes
 

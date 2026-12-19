@@ -60,6 +60,32 @@ except ImportError:
     HAS_SCREEN_CAPTURE_API = False
 
 
+def has_capture_permission() -> bool:
+    """True when macOS lets us capture other apps' windows (Screen Recording).
+    Without the Quartz API we can't tell, so assume yes."""
+    if not HAS_SCREEN_CAPTURE_API:
+        return True
+    try:
+        return bool(CGPreflightScreenCaptureAccess())
+    except Exception:
+        return True
+
+
+SCREEN_RECORDING_SETTINGS = ("x-apple.systempreferences:com.apple.preference.security"
+                             "?Privacy_ScreenCapture")
+
+
+def open_capture_settings():
+    """Register ScreenChalk in the Screen Recording list and open that page."""
+    if HAS_SCREEN_CAPTURE_API:
+        try:
+            CGRequestScreenCaptureAccess()   # adds the app to the list (prompts once)
+        except Exception:
+            pass
+    import subprocess
+    subprocess.Popen(["open", SCREEN_RECORDING_SETTINGS])
+
+
 def join_active_space(widget):
     """Keep a floating window visible above every other app/Space,
     including other apps' fullscreen Spaces: raise it to screen-saver
@@ -561,7 +587,7 @@ class FlatBtn(QToolButton):
             p.drawRoundedRect(r, 8, 8)
         if not self.isEnabled():
             p.setOpacity(0.28)
-        box = min(self.width(), self.height()) - 10
+        box = min(round(self.height() * 2 / 3), self.width() - 4)
         p.translate((self.width() - box) / 2, (self.height() - box) / 2)
         p.scale(box / 24, box / 24)
         paint_icon(p, self.icon_name, QColor("white") if on else UI_FG, self.tint)
@@ -687,7 +713,7 @@ class SizeBtn(QToolButton):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(20, 24, 40, 18))
             p.drawRoundedRect(r, 6, 6)
-        d = min(3 + self.size_px * 0.55, 14)
+        d = min(3 + self.size_px * 0.55, 14, self.width() - 3)
         col = QColor(self.dot_color)
         col.setAlpha(255)
         light = (0.3 * col.red() + 0.59 * col.green() + 0.11 * col.blue()) > 225
@@ -695,6 +721,76 @@ class SizeBtn(QToolButton):
         p.setBrush(QBrush(col))
         p.drawEllipse(QRectF((self.width() - d) / 2, (self.height() - d) / 2, d, d))
         p.end()
+
+
+class ColorDropBtn(QToolButton):
+    """Shows the current color; click to open the color panel."""
+
+    def __init__(self, width):
+        super().__init__()
+        self.color = QColor(OPAQUE_COLORS[0])
+        self.open = False
+        self.setFixedSize(width, 24)
+        self.setToolTip("Colors (click to choose)")
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("QToolButton { border: none; background: transparent; }")
+
+    def set_color(self, c: QColor):
+        self.color = QColor(c)
+        self.update()
+
+    def enterEvent(self, e):
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self.update()
+        super().leaveEvent(e)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        if self.open or self.underMouse():
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(20, 24, 40, 30 if self.open else 18))
+            p.drawRoundedRect(r, 7, 7)
+        col = QColor(self.color)
+        highlighter = col.alpha() < 255
+        col.setAlpha(255)
+        sw = QRectF(r.left() + 4, r.center().y() - 7, 22, 14)
+        p.setPen(QPen(QColor(20, 24, 40, 55), 1))
+        p.setBrush(QBrush(col))
+        p.drawRoundedRect(sw, 3 if highlighter else 7, 3 if highlighter else 7)
+        if highlighter:   # same diagonal band as the highlighter swatches
+            p.save()
+            p.setClipRect(sw)
+            _fill(p, QColor(255, 255, 255, 95))
+            p.drawPolygon(_poly((sw.left() + 4, sw.bottom()), (sw.left() + 10, sw.bottom()),
+                                (sw.left() + 16, sw.top()), (sw.left() + 10, sw.top())))
+            p.restore()
+        # caret: points right when closed (panel opens to the side), left when open
+        cx, cy = r.right() - 7, r.center().y()
+        _fill(p, UI_FG)
+        if self.open:
+            p.drawPolygon(_poly((cx + 2.5, cy - 4), (cx + 2.5, cy + 4), (cx - 2.5, cy)))
+        else:
+            p.drawPolygon(_poly((cx - 2.5, cy - 4), (cx - 2.5, cy + 4), (cx + 2.5, cy)))
+        p.end()
+
+
+class ColorPanel(QWidget):
+    """Floating swatch panel, a child of the canvas so it stays above it."""
+
+    def __init__(self, canvas):
+        super().__init__(canvas)
+        self.setStyleSheet(PANEL_STYLE.format(cls="ColorPanel", r=12))
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.hide()
+
+    def mousePressEvent(self, e):
+        e.accept()   # don't let clicks on the panel's padding reach the canvas
 
 
 def _separator(root):
@@ -719,20 +815,22 @@ PANEL_STYLE = (
 
 
 class Toolbar(QWidget):
-    COLS = 3
+    COLS = 2
+    BTN = 26   # toolbar button height (icons keep this size)
+    BTN_W = 22  # toolbar button width: narrow, so the two columns sit close
 
     def __init__(self, canvas):
         super().__init__(canvas)
         self.canvas = canvas
         self._drag = None
-        self.setStyleSheet(PANEL_STYLE.format(cls="Toolbar", r=14))
+        self.setStyleSheet(PANEL_STYLE.format(cls="Toolbar", r=10))
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 3, 6, 8)
-        root.setSpacing(4)
+        root.setContentsMargins(1, 3, 1, 4)
+        root.setSpacing(3)
 
-        def grid_of(widgets, cols=self.COLS, spacing=2):
+        def grid_of(widgets, cols=self.COLS, spacing=0):
             g = QGridLayout()
             g.setHorizontalSpacing(spacing)
             g.setVerticalSpacing(spacing)
@@ -741,24 +839,16 @@ class Toolbar(QWidget):
                             alignment=Qt.AlignmentFlag.AlignHCenter)
             root.addLayout(g)
 
-        top = QHBoxLayout()
-        top.setContentsMargins(0, 0, 0, 0)
-        top.addSpacing(20)
-        top.addWidget(_grip(), 1)
-        self.help_btn = FlatBtn("help", "Keyboard shortcuts  [?]", fixed=20)
-        self.help_btn.clicked.connect(canvas.toggle_help)
-        top.addWidget(self.help_btn)
-        root.addLayout(top)
+        root.addWidget(_grip("• •"))
 
-        # --- mode + done
-        self.mode_frozen = FlatBtn("frozen", "Frozen mode")
-        self.mode_live = FlatBtn("live", "Live mode")
-        self.mode_frozen.clicked.connect(lambda: canvas.on_mode_btn(live=False))
-        self.mode_live.clicked.connect(lambda: canvas.on_mode_btn(live=True))
+        # --- help + done (the mode is chosen from the launcher before drawing,
+        #     so the toolbar carries no frozen/live switch)
+        self.help_btn = FlatBtn("help", "Keyboard shortcuts  [?]")
+        self.help_btn.clicked.connect(canvas.toggle_help)
         done = QToolButton()
         done.setText("✓")
         done.setToolTip("Done — close canvas")
-        done.setFixedSize(FlatBtn.SIZE, FlatBtn.SIZE)
+        done.setFixedSize(self.BTN_W, self.BTN)
         done.setCursor(Qt.CursorShape.PointingHandCursor)
         done.setStyleSheet(
             "QToolButton { color: white; font-size: 17px; font-weight: bold; border: none;"
@@ -767,7 +857,7 @@ class Toolbar(QWidget):
             " QToolButton:hover { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
             " stop:0 #33FF99, stop:1 #18D8F0); }")
         done.clicked.connect(canvas.finish)
-        grid_of([self.mode_frozen, self.mode_live, done])
+        grid_of([self.help_btn, done])
         _separator(root)
 
         # --- pen sizes (dots shown in the current color)
@@ -780,10 +870,30 @@ class Toolbar(QWidget):
             self.size_btns.append(b)
             if s == canvas.pen_size:
                 b.setChecked(True)
-        grid_of(self.size_btns, cols=len(PEN_SIZES), spacing=0)
+        grid_of(self.size_btns, cols=3, spacing=0)
         _separator(root)
 
-        # --- colors: vivid pen colors + custom, then neon highlighters
+        # --- colors live in a pop-out panel; the toolbar keeps one button
+        #     showing the current color
+        self.color_drop = ColorDropBtn(self.COLS * self.BTN_W)
+        self.color_drop.clicked.connect(self.toggle_colors)
+        root.addWidget(self.color_drop, alignment=Qt.AlignmentFlag.AlignHCenter)
+        _separator(root)
+
+        self.color_panel = ColorPanel(canvas)
+        proot = QVBoxLayout(self.color_panel)
+        proot.setContentsMargins(6, 6, 6, 6)
+        proot.setSpacing(4)
+
+        def panel_grid(widgets):
+            g = QGridLayout()
+            g.setHorizontalSpacing(0)
+            g.setVerticalSpacing(0)
+            for i, w in enumerate(widgets):
+                g.addWidget(w, i // 4, i % 4, alignment=Qt.AlignmentFlag.AlignHCenter)
+            proot.addLayout(g)
+
+        # vivid pen colors + custom, then neon highlighters
         self.color_group = QButtonGroup(self)
         self.color_btns = []
         opaque = []
@@ -798,7 +908,8 @@ class Toolbar(QWidget):
         self.color_group.addButton(self.custom_btn)
         opaque.append(self.custom_btn)
         opaque[0].setChecked(True)
-        grid_of(opaque, cols=4, spacing=0)
+        panel_grid(opaque)
+        _separator(proot)
 
         hl = []
         for ct in TRANSPARENT_COLORS:
@@ -807,8 +918,11 @@ class Toolbar(QWidget):
             self.color_group.addButton(b)
             self.color_btns.append(b)
             hl.append(b)
-        grid_of(hl, cols=4, spacing=0)
-        _separator(root)
+        panel_grid(hl)
+        # picking any swatch closes the panel (custom opens its dialog first)
+        for b in self.color_btns:
+            b.clicked.connect(self.hide_colors)
+        self.color_panel.adjustSize()
 
         # --- tools (tooltips show the single-key shortcut)
         self.tool_group = QButtonGroup(self)
@@ -885,12 +999,18 @@ class Toolbar(QWidget):
         action_btns.append(self.pause_btn)
         grid_of(action_btns)
 
+        for b in self.findChildren(FlatBtn):
+            b.setFixedSize(self.BTN_W, self.BTN)
+        for b in self.size_btns:          # 3 per row must fit in two button widths
+            b.setFixedSize(14, 22)
+
         self.tool_btns[Tool.PEN].setChecked(True)
         self.on_color_changed(canvas.color)
         self.adjustSize()
 
     # ---- color feedback: pen icon, filled shapes and size dots follow the color
     def on_color_changed(self, c: QColor):
+        self.color_drop.set_color(c)
         solid = QColor(c)
         solid.setAlpha(255)
         for b in self.size_btns:
@@ -923,6 +1043,33 @@ class Toolbar(QWidget):
         self.timer_btn.highlight = c.countdown_end is not None
         for b in (self.fade_btn, self.board_btn, self.timer_btn):
             b.update()
+
+    # ---- color panel (pops out beside the toolbar, next to the color button)
+    def toggle_colors(self):
+        if self.color_panel.isVisible():
+            self.hide_colors()
+        else:
+            self.show_colors()
+
+    def show_colors(self):
+        panel, cv = self.color_panel, self.canvas
+        btn = self.color_drop.mapTo(cv, QPoint(0, 0))
+        x = self.x() + self.width() + 6
+        if x + panel.width() > cv.width():          # no room on the right: open left
+            x = self.x() - panel.width() - 6
+        y = btn.y() + (self.color_drop.height() - panel.height()) // 2
+        y = max(0, min(y, cv.height() - panel.height()))
+        panel.move(max(0, x), y)
+        panel.show()
+        panel.raise_()
+        self.color_drop.open = True
+        self.color_drop.update()
+
+    def hide_colors(self):
+        if self.color_panel.isVisible():
+            self.color_panel.hide()
+        self.color_drop.open = False
+        self.color_drop.update()
 
     def update_timer_tip(self, minutes: int):
         self.timer_btn.setToolTip(
@@ -958,10 +1105,7 @@ class Toolbar(QWidget):
         self.canvas.set_color(QColor(c))
 
     def set_mode_indicator(self, live: bool):
-        self.mode_frozen.highlight = not live
-        self.mode_live.highlight = live
-        self.mode_frozen.update()
-        self.mode_live.update()
+        pass   # the toolbar no longer shows mode buttons
 
     def set_live_mode(self, live: bool):
         for t in LIVE_DISABLED_TOOLS:
@@ -972,6 +1116,7 @@ class Toolbar(QWidget):
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
+            self.hide_colors()
             self._drag = e.position().toPoint()
 
     def mouseMoveEvent(self, e):
@@ -1134,6 +1279,7 @@ class Canvas(QWidget):
         self.activateWindow()
 
     def finish(self):
+        self.toolbar.hide_colors()
         if self.text_edit:
             self.text_edit.deleteLater()
             self.text_edit = None
@@ -1144,6 +1290,7 @@ class Canvas(QWidget):
         self.hide()
 
     def pause(self):
+        self.toolbar.hide_colors()
         if self.text_edit:
             self.text_edit.commit()
         if self.path_vertices:
@@ -1228,6 +1375,19 @@ class Canvas(QWidget):
 
     def composite(self) -> QPixmap:
         if self.live:
+            if not has_capture_permission():
+                # Grabbing now would pop the system permission dialog under
+                # the full-screen canvas, where it can't be clicked, and
+                # return only the wallpaper. Leave the canvas and explain.
+                self.pause()
+                self.launcher.set_permission_locked(True)
+                self.launcher.show_error(
+                    "Copying or saving in live mode needs Screen Recording "
+                    "permission. Turn on ScreenChalk in System Settings -> "
+                    "Privacy & Security -> Screen & System Audio Recording, "
+                    "then quit and reopen ScreenChalk.")
+                return None
+            self.toolbar.hide_colors()
             self.toolbar.hide()
             self._suppress_overlays = True
             self.repaint()
@@ -1257,7 +1417,9 @@ class Canvas(QWidget):
         return out
 
     def copy_clip(self):
-        QApplication.clipboard().setPixmap(self.composite())
+        out = self.composite()
+        if out is not None:
+            QApplication.clipboard().setPixmap(out)
 
     def quick_save(self):
         """Save straight to Desktop with a timestamped name, no dialog."""
@@ -1268,7 +1430,10 @@ class Canvas(QWidget):
             desktop = os.path.expanduser("~")
         name = datetime.datetime.now().strftime("screenchalk_%Y%m%d_%H%M%S.png")
         path = os.path.join(desktop, name)
-        ok = self.composite().save(path)
+        out = self.composite()
+        if out is None:
+            return
+        ok = out.save(path)
         self.flash(f"Saved: {name}" if ok else "Save failed")
 
     def flash(self, text: str, msec: int = 1800):
@@ -1289,6 +1454,9 @@ class Canvas(QWidget):
         # modal dialog is up, then restore it. composite() reads from the
         # stored screenshot/annot (frozen) or re-grabs the screen (live), so
         # it doesn't need the overlay visible.
+        if self.live and not has_capture_permission():
+            self.composite()     # explains, pauses, locks; no dialog first
+            return
         self.hide()
         QApplication.processEvents()
         try:
@@ -1300,7 +1468,9 @@ class Canvas(QWidget):
             self.raise_()
             self.activateWindow()
         if path:
-            self.composite().save(path)
+            out = self.composite()
+            if out is not None:
+                out.save(path)
 
     def commit_text(self, pos: QPointF, text: str, font: QFont):
         self.push_undo()
@@ -1382,6 +1552,11 @@ class Canvas(QWidget):
 
     def mousePressEvent(self, e):
         pos = e.position()
+
+        # A click outside the open color panel just closes it
+        if self.toolbar.color_panel.isVisible():
+            self.toolbar.hide_colors()
+            return
 
         # Polyline: right-click finishes
         if e.button() == Qt.MouseButton.RightButton and self.tool == Tool.PATH:
@@ -1818,6 +1993,9 @@ class Canvas(QWidget):
         p.drawText(QRectF(x, y, w, h), Qt.AlignmentFlag.AlignCenter, text)
 
     def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape and self.toolbar.color_panel.isVisible():
+            self.toolbar.hide_colors()
+            return
         if e.key() == Qt.Key.Key_Escape and self.show_help:
             self.toggle_help()
             return
@@ -2144,10 +2322,53 @@ class Launcher(QWidget):
         lay.addWidget(frozen, alignment=Qt.AlignmentFlag.AlignHCenter)
         lay.addWidget(live, alignment=Qt.AlignmentFlag.AlignHCenter)
         lay.addWidget(resume, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        # Shown instead of usable start buttons until Screen Recording is granted
+        perm = QToolButton()
+        perm.setText("!")
+        perm.setToolTip("ScreenChalk needs Screen Recording permission.\n"
+                        "Click to open System Settings, turn ScreenChalk on,\n"
+                        "then quit and reopen ScreenChalk.")
+        perm.setFixedSize(FlatBtn.SIZE, FlatBtn.SIZE)
+        perm.setCursor(Qt.CursorShape.PointingHandCursor)
+        perm.setStyleSheet(
+            "QToolButton { color: white; font-size: 17px; font-weight: bold; border: none;"
+            " border-radius: 8px; background: #FF9100; }"
+            " QToolButton:hover { background: #FFAB40; }")
+        perm.clicked.connect(self.ask_permission)
+        perm.hide()
+        self.btn_perm = perm
+        lay.addWidget(perm, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        self.locked = False
+        self._perm_timer = QTimer(self)
+        self._perm_timer.setInterval(2000)
+        self._perm_timer.timeout.connect(self.refresh_permission)
         self.adjustSize()
 
         geo = QGuiApplication.primaryScreen().geometry()
         self.move(geo.right() - self.width() - 16, geo.top() + 60)
+
+    # ---- Screen Recording permission gate
+    def set_permission_locked(self, locked: bool):
+        """While locked, the start buttons (and F6) are disabled and the orange
+        '!' button leads to System Settings."""
+        self.locked = locked
+        self.btn_perm.setVisible(locked)
+        for b in (self.btn_frozen, self.btn_live):
+            b.setEnabled(not locked)
+            b.update()
+        if locked:
+            self._perm_timer.start()
+        else:
+            self._perm_timer.stop()
+        self.adjustSize()
+
+    def refresh_permission(self):
+        self.set_permission_locked(not has_capture_permission())
+
+    def ask_permission(self):
+        open_capture_settings()
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
@@ -2207,6 +2428,9 @@ class Launcher(QWidget):
 
     def start_mode(self, live: bool):
         if self.busy or self.paused or self.canvas.isVisible():
+            return
+        if self.locked:          # F6 lands here too: send the user to Settings
+            self.ask_permission()
             return
         self.busy = True
         # Go invisible instead of hide(): a hidden launcher leaves the app
@@ -2299,6 +2523,12 @@ def main():
     
     launcher.show()
     join_active_space(launcher)
+
+    # First run (or permission lost after an update): lock the start buttons
+    # and take the user to the Screen Recording page before anything else.
+    if not has_capture_permission():
+        launcher.set_permission_locked(True)
+        QTimer.singleShot(500, launcher.ask_permission)
     sys.exit(app.exec())
 
 
